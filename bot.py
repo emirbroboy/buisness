@@ -26,7 +26,7 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 # Константы
-DEVELOPER_ID = int(os.getenv("DEVELOPER_ID"))
+DEVELOPER_ID = int(os.getenv("DEVELOPER_ID", "7774251280"))  # Добавлено значение по умолчанию
 ORDERS_FILE = "orders.json"
 USERS_FILE = "users.json"
 
@@ -58,7 +58,7 @@ class OrderBot:
         self.orders[order_id] = {
             'user_id': user.id,
             'user_name': user.first_name,
-            'user_username': user.username,
+            'user_username': user.username if user.username else "без_username",
             'order_text': order_text,
             'price': price,
             'status': 'new',
@@ -208,8 +208,9 @@ async def send_order_final(update: Update, context: ContextTypes.DEFAULT_TYPE):
 """
             
             keyboard = [
-                [InlineKeyboardButton("📞 Написать", 
-                  url=f"tg://user?id={pending['user'].id}")]
+                [InlineKeyboardButton("📞 Написать клиенту", 
+                  url=f"tg://user?id={pending['user'].id}")],
+                [InlineKeyboardButton("⚙️ Открыть панель", callback_data="refresh")]
             ]
             
             try:
@@ -252,7 +253,6 @@ async def developer_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
 • Всего заказов: {len(orders)}
 • Новых: {new_orders}
 • В работе: {in_progress_orders}
-• Пользователей: {len(bot.users)}
 
 📋 **Последние 5 заказов:**
 """
@@ -273,7 +273,7 @@ async def developer_panel(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             await update.callback_query.edit_message_text(text, parse_mode='Markdown', reply_markup=reply_markup)
             await update.callback_query.answer("✅ Обновлено")
-        except Exception: # Can fail if message is not modified
+        except Exception:
             await update.callback_query.answer("✅ Обновлено")
     else:
         await update.message.reply_text(text, parse_mode='Markdown', reply_markup=reply_markup)
@@ -330,14 +330,26 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 **Текст заказа:**
 {order['order_text']}
 """
-        keyboard = [
-            [
-                InlineKeyboardButton("✅ Принять", callback_data=f"accept_order_{order_id}"),
-                InlineKeyboardButton("🏁 Завершить", callback_data=f"complete_order_{order_id}"),
-            ],
-            [InlineKeyboardButton("📞 Написать клиенту", url=f"tg://user?id={order['user_id']}")],
-            [InlineKeyboardButton("⬅️ К списку заказов", callback_data="all_orders")]
-        ]
+        keyboard = []
+        
+        if order['status'] == 'new':
+            keyboard.append([
+                InlineKeyboardButton("⏳ В работу", callback_data=f"accept_order_{order_id}"),
+                InlineKeyboardButton("✅ Завершить", callback_data=f"complete_order_{order_id}"),
+            ])
+        elif order['status'] == 'in_progress':
+            keyboard.append([
+                InlineKeyboardButton("✅ Завершить", callback_data=f"complete_order_{order_id}"),
+                InlineKeyboardButton("🔄 В ожидание", callback_data=f"back_to_new_{order_id}"),
+            ])
+        elif order['status'] == 'done':
+            keyboard.append([
+                InlineKeyboardButton("🔄 В работу", callback_data=f"accept_order_{order_id}"),
+            ])
+        
+        keyboard.append([InlineKeyboardButton("📞 Написать клиенту", url=f"tg://user?id={order['user_id']}")])
+        keyboard.append([InlineKeyboardButton("⬅️ К списку заказов", callback_data="all_orders")])
+        
         await query.edit_message_text(text, reply_markup=InlineKeyboardMarkup(keyboard), parse_mode='Markdown')
 
     elif data.startswith("accept_order_"):
@@ -358,6 +370,15 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         query.data = f"view_order_{order_id}"
         await button_handler(update, context)
 
+    elif data.startswith("back_to_new_"):
+        order_id = data.split("_")[3]
+        bot.orders[order_id]['status'] = 'new'
+        bot.orders[order_id]['updated_at'] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        bot.save_data(bot.orders, ORDERS_FILE)
+        await query.answer("🔄 Статус изменен на 'новый'")
+        query.data = f"view_order_{order_id}"
+        await button_handler(update, context)
+
     elif data == "back_to_panel":
         await developer_panel(update, context)
 
@@ -368,15 +389,19 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Обработка текстовых сообщений"""
     text = update.message.text
     
-    if text == "📋 Мои заказы":
+    if text == "📝 Создать заказ":
+        return await new_order(update, context)
+    
+    elif text == "📋 Мои заказы":
         user_orders = []
         for oid, order in bot.orders.items():
             if order['user_id'] == update.effective_user.id:
-                status = {'new': '🆕', 'done': '✅'}.get(order['status'], '📝')
+                status_map = {'new': '🆕', 'in_progress': '⏳', 'done': '✅'}
+                status = status_map.get(order['status'], '📝')
                 user_orders.append(f"{status} #{oid[-6:]} - {order['created_at'][:10]}")
         
         if user_orders:
-            await update.message.reply_text("📋 **Ваши заказы:**\n\n" + "\n".join(user_orders))
+            await update.message.reply_text("📋 **Ваши заказы:**\n\n" + "\n".join(user_orders), parse_mode='Markdown')
         else:
             await update.message.reply_text("📭 У вас пока нет заказов.")
     
@@ -407,7 +432,7 @@ def main():
     """Основная функция"""
     TOKEN = os.getenv("TELEGRAM_BOT_TOKEN")
     if not TOKEN:
-        logger.error("Токен не найден! Проверь .env файл.")
+        logger.error("Токен не найден! Проверьте .env файл или переменные окружения.")
         return
     
     app = Application.builder().token(TOKEN).build()
@@ -415,7 +440,7 @@ def main():
     # Conversation Handler
     conv_handler = ConversationHandler(
         entry_points=[
-            MessageHandler(filters.Regex("^📝 Создать заказ$"), new_order)
+            MessageHandler(filters.TEXT & filters.Regex("^📝 Создать заказ$"), new_order)
         ],
         states={
             TYPING_ORDER: [
@@ -431,7 +456,8 @@ def main():
                 CallbackQueryHandler(send_order_final)
             ]
         },
-        fallbacks=[CommandHandler('cancel', cancel)]
+        fallbacks=[CommandHandler('cancel', cancel)],
+        allow_reentry=True
     )
     
     app.add_handler(CommandHandler("start", start))
@@ -440,9 +466,25 @@ def main():
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_text))
     
+    # Обработчик ошибок
+    app.add_error_handler(error_handler)
+    
     # Запуск бота
     logger.info("Бот запущен...")
-    app.run_polling()
+    app.run_polling(allowed_updates=Update.ALL_TYPES, drop_pending_updates=True)
+
+async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Обработка ошибок"""
+    logger.error(f"Exception while handling an update: {context.error}")
+    
+    # Можно отправить сообщение разработчику об ошибке
+    try:
+        await context.bot.send_message(
+            chat_id=DEVELOPER_ID,
+            text=f"❌ Ошибка в боте:\n{context.error}"
+        )
+    except Exception as e:
+        logger.error(f"Не удалось отправить уведомление об ошибке: {e}")
 
 if __name__ == '__main__':
     main()
